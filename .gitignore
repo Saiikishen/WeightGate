@@ -1,3 +1,6 @@
 /target/
 *.safetensors
 *.lock.json
+*.signed.json
+*.pem
+*.key

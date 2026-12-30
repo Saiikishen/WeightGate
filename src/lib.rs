@@ -1,11 +1,12 @@
 //! Pin a trusted SafeTensors checkpoint, then audit fine-tunes by exact tensor name.
 //!
 //! [scan()] streams the file once. [Manifest::review] compares logical contents,
-//! independent of tensor order, JSON formatting and physical offsets. Keep the
-//! manifest and the list of mutable names outside the candidate's control.
+//! independent of tensor order, JSON formatting and physical offsets. Use
+//! [signed] to authenticate both the baseline and the allowed changes.
 
 mod header;
 mod scan;
+pub mod signed;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -18,6 +19,21 @@ const MAX_LOCK_BYTES: u64 = 64 * 1024 * 1024;
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+fn valid_hash(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn read_lock_bytes(reader: impl Read) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(MAX_LOCK_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_LOCK_BYTES {
+        return Err(invalid("lock exceeds 64 MiB"));
+    }
+    Ok(bytes)
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -114,6 +130,10 @@ impl Manifest {
     /// Read a trusted lock, rejecting unknown versions, duplicate or unsorted
     /// names and malformed digests. This does not authenticate its origin.
     pub fn read(reader: impl Read) -> io::Result<Self> {
+        Self::from_bytes(&read_lock_bytes(reader)?)
+    }
+
+    fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Lock {
@@ -122,23 +142,13 @@ impl Manifest {
             tensors: Vec<Fingerprint>,
         }
 
-        let mut bytes = Vec::new();
-        reader.take(MAX_LOCK_BYTES + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_LOCK_BYTES {
-            return Err(invalid("lock exceeds 64 MiB"));
-        }
-        let lock: Lock = serde_json::from_slice(&bytes).map_err(|e| {
+        let lock: Lock = serde_json::from_slice(bytes).map_err(|e| {
             invalid(format!(
                 "invalid lock at line {}, column {}",
                 e.line(),
                 e.column()
             ))
         })?;
-        let valid_hash = |s: &str| {
-            s.len() == 64
-                && s.bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        };
         if lock.version != VERSION {
             return Err(invalid("unsupported lock version"));
         }
